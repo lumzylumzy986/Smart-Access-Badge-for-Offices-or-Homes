@@ -158,6 +158,57 @@
     )
 )
 
+(define-private (is-valid-badge-for-location
+        (badge-id uint)
+        (location-id uint)
+    )
+    (match (get-badge-info badge-id)
+        badge-data (and
+            (get active badge-data)
+            (is-eq (get location-id badge-data) location-id)
+            (> (get expires-at badge-data) stacks-block-height)
+        )
+        false
+    )
+)
+
+(define-private (check-single-badge
+        (badge-id uint)
+        (state {
+            location-id: uint,
+            found: bool,
+        })
+    )
+    (if (get found state)
+        state
+        (if (is-valid-badge-for-location badge-id (get location-id state))
+            (merge state { found: true })
+            state
+        )
+    )
+)
+
+(define-private (check-badges-for-location
+        (badge-list (list 50 uint))
+        (location-id uint)
+    )
+    (get found
+        (fold check-single-badge badge-list {
+            location-id: location-id,
+            found: false,
+        })
+    )
+)
+
+(define-read-only (has-valid-badge-for-location
+        (user principal)
+        (location-id uint)
+    )
+    (let ((user-badge-list (get-user-badges user)))
+        (check-badges-for-location user-badge-list location-id)
+    )
+)
+
 ;; Public functions
 (define-public (create-location
         (name (string-ascii 64))
@@ -343,5 +394,366 @@
         (asserts! (is-contract-owner tx-sender) ERR_UNAUTHORIZED)
         (var-set contract-paused paused)
         (ok paused)
+    )
+)
+(define-map multisig-configs
+    uint
+    {
+        required-signatures: uint,
+        signers: (list 10 principal),
+        active: bool,
+    }
+)
+
+(define-map pending-badge-requests
+    uint
+    {
+        recipient: principal,
+        location-id: uint,
+        access-level: uint,
+        duration-blocks: uint,
+        metadata-uri: (string-ascii 256),
+        signatures: (list 10 principal),
+        created-at: uint,
+        expires-at: uint,
+    }
+)
+
+(define-data-var next-request-id uint u1)
+
+(define-read-only (get-multisig-config (location-id uint))
+    (map-get? multisig-configs location-id)
+)
+
+(define-read-only (get-pending-request (request-id uint))
+    (map-get? pending-badge-requests request-id)
+)
+
+(define-public (setup-multisig
+        (location-id uint)
+        (required-signatures uint)
+        (signers (list 10 principal))
+    )
+    (begin
+        (asserts! (is-location-admin tx-sender location-id) ERR_UNAUTHORIZED)
+        (asserts! (> required-signatures u0) ERR_INVALID_INPUT)
+        (asserts! (<= required-signatures (len signers)) ERR_INVALID_INPUT)
+        (asserts! (> (len signers) u0) ERR_INVALID_INPUT)
+        (map-set multisig-configs location-id {
+            required-signatures: required-signatures,
+            signers: signers,
+            active: true,
+        })
+        (ok true)
+    )
+)
+
+(define-public (create-badge-request
+        (recipient principal)
+        (location-id uint)
+        (access-level uint)
+        (duration-blocks uint)
+        (metadata-uri (string-ascii 256))
+    )
+    (let (
+            (request-id (var-get next-request-id))
+            (current-block stacks-block-height)
+            (multisig-config (get-multisig-config location-id))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (is-location-admin tx-sender location-id) ERR_UNAUTHORIZED)
+        (asserts! (is-some multisig-config) ERR_NOT_FOUND)
+        (asserts! (<= access-level u10) ERR_INVALID_INPUT)
+        (asserts! (> duration-blocks u0) ERR_INVALID_INPUT)
+        (map-set pending-badge-requests request-id {
+            recipient: recipient,
+            location-id: location-id,
+            access-level: access-level,
+            duration-blocks: duration-blocks,
+            metadata-uri: metadata-uri,
+            signatures: (list),
+            created-at: current-block,
+            expires-at: (+ current-block u1440),
+        })
+        (var-set next-request-id (+ request-id u1))
+        (ok request-id)
+    )
+)
+
+(define-public (sign-badge-request (request-id uint))
+    (let (
+            (request-data (unwrap! (get-pending-request request-id) ERR_NOT_FOUND))
+            (multisig-config (unwrap! (get-multisig-config (get location-id request-data))
+                ERR_NOT_FOUND
+            ))
+            (current-signatures (get signatures request-data))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (> (get expires-at request-data) stacks-block-height)
+            ERR_BADGE_EXPIRED
+        )
+        (asserts! (is-some (index-of (get signers multisig-config) tx-sender))
+            ERR_UNAUTHORIZED
+        )
+        (asserts! (is-none (index-of current-signatures tx-sender))
+            ERR_ALREADY_EXISTS
+        )
+        (let ((new-signatures (unwrap! (as-max-len? (append current-signatures tx-sender) u10)
+                ERR_INVALID_INPUT
+            )))
+            (map-set pending-badge-requests request-id
+                (merge request-data { signatures: new-signatures })
+            )
+            (if (>= (len new-signatures)
+                    (get required-signatures multisig-config)
+                )
+                (execute-badge-mint request-id)
+                (ok false)
+            )
+        )
+    )
+)
+
+(define-private (execute-badge-mint (request-id uint))
+    (let (
+            (request-data (unwrap! (get-pending-request request-id) ERR_NOT_FOUND))
+            (badge-id (var-get next-badge-id))
+            (current-block stacks-block-height)
+            (expires-at (+ current-block (get duration-blocks request-data)))
+        )
+        (try! (nft-mint? access-badge badge-id (get recipient request-data)))
+        (map-set badges badge-id {
+            owner: (get recipient request-data),
+            location-id: (get location-id request-data),
+            access-level: (get access-level request-data),
+            issued-at: current-block,
+            expires-at: expires-at,
+            active: true,
+            metadata-uri: (get metadata-uri request-data),
+        })
+        (map-set user-badges (get recipient request-data)
+            (unwrap!
+                (as-max-len?
+                    (append (get-user-badges (get recipient request-data))
+                        badge-id
+                    )
+                    u50
+                )
+                ERR_INVALID_INPUT
+            ))
+        (var-set next-badge-id (+ badge-id u1))
+        (map-delete pending-badge-requests request-id)
+        (ok true)
+    )
+)
+
+(define-map visitor-badges
+    uint
+    {
+        visitor: principal,
+        sponsor: principal,
+        location-id: uint,
+        access-level: uint,
+        issued-at: uint,
+        expires-at: uint,
+        active: bool,
+        purpose: (string-ascii 128),
+    }
+)
+
+(define-map sponsor-limits
+    principal
+    {
+        max-concurrent-visitors: uint,
+        current-active-visitors: uint,
+        total-sponsored: uint,
+    }
+)
+
+(define-map visitor-access-logs
+    {
+        visitor-badge-id: uint,
+        timestamp: uint,
+    }
+    {
+        location-id: uint,
+        sponsor: principal,
+        success: bool,
+        stacks-block-height: uint,
+    }
+)
+
+(define-data-var next-visitor-badge-id uint u1)
+
+(define-read-only (get-visitor-badge-info (visitor-badge-id uint))
+    (map-get? visitor-badges visitor-badge-id)
+)
+
+(define-read-only (get-sponsor-limits (sponsor principal))
+    (default-to {
+        max-concurrent-visitors: u5,
+        current-active-visitors: u0,
+        total-sponsored: u0,
+    }
+        (map-get? sponsor-limits sponsor)
+    )
+)
+
+(define-read-only (can-sponsor-visitor (sponsor principal))
+    (let ((limits (get-sponsor-limits sponsor)))
+        (< (get current-active-visitors limits)
+            (get max-concurrent-visitors limits)
+        )
+    )
+)
+
+(define-public (set-sponsor-limits
+        (sponsor principal)
+        (max-concurrent uint)
+    )
+    (let ((current-limits (get-sponsor-limits sponsor)))
+        (asserts! (is-contract-owner tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (> max-concurrent u0) ERR_INVALID_INPUT)
+        (asserts! (<= max-concurrent u20) ERR_INVALID_INPUT)
+        (map-set sponsor-limits sponsor
+            (merge current-limits { max-concurrent-visitors: max-concurrent })
+        )
+        (ok true)
+    )
+)
+
+(define-public (sponsor-visitor-badge
+        (visitor principal)
+        (location-id uint)
+        (duration-blocks uint)
+        (purpose (string-ascii 128))
+    )
+    (let (
+            (visitor-badge-id (var-get next-visitor-badge-id))
+            (current-block stacks-block-height)
+            (expires-at (+ current-block duration-blocks))
+            (sponsor-badges (get-user-badges tx-sender))
+            (sponsor-limits-data (get-sponsor-limits tx-sender))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (> (len sponsor-badges) u0) ERR_UNAUTHORIZED)
+        (asserts! (can-sponsor-visitor tx-sender) ERR_INVALID_INPUT)
+        (asserts! (> duration-blocks u0) ERR_INVALID_INPUT)
+        (asserts! (<= duration-blocks u144) ERR_INVALID_INPUT)
+        (asserts! (> (len purpose) u0) ERR_INVALID_INPUT)
+        (asserts! (has-valid-badge-for-location tx-sender location-id)
+            ERR_UNAUTHORIZED
+        )
+        (map-set visitor-badges visitor-badge-id {
+            visitor: visitor,
+            sponsor: tx-sender,
+            location-id: location-id,
+            access-level: u1,
+            issued-at: current-block,
+            expires-at: expires-at,
+            active: true,
+            purpose: purpose,
+        })
+        (map-set sponsor-limits tx-sender
+            (merge sponsor-limits-data {
+                current-active-visitors: (+ (get current-active-visitors sponsor-limits-data) u1),
+                total-sponsored: (+ (get total-sponsored sponsor-limits-data) u1),
+            })
+        )
+        (var-set next-visitor-badge-id (+ visitor-badge-id u1))
+        (ok visitor-badge-id)
+    )
+)
+
+(define-public (visitor-request-access
+        (visitor-badge-id uint)
+        (location-id uint)
+    )
+    (let (
+            (visitor-badge-data (unwrap! (get-visitor-badge-info visitor-badge-id) ERR_NOT_FOUND))
+            (current-block stacks-block-height)
+            (timestamp (unwrap-panic (get-stacks-block-info? time current-block)))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq tx-sender (get visitor visitor-badge-data))
+            ERR_UNAUTHORIZED
+        )
+        (asserts! (is-eq location-id (get location-id visitor-badge-data))
+            ERR_INVALID_INPUT
+        )
+        (asserts! (get active visitor-badge-data) ERR_ACCESS_DENIED)
+        (asserts! (> (get expires-at visitor-badge-data) current-block)
+            ERR_BADGE_EXPIRED
+        )
+        (map-set visitor-access-logs {
+            visitor-badge-id: visitor-badge-id,
+            timestamp: timestamp,
+        } {
+            location-id: location-id,
+            sponsor: (get sponsor visitor-badge-data),
+            success: true,
+            stacks-block-height: current-block,
+        })
+        (ok {
+            access-granted: true,
+            sponsor: (get sponsor visitor-badge-data),
+            timestamp: timestamp,
+            stacks-block-height: current-block,
+        })
+    )
+)
+
+(define-public (revoke-visitor-badge (visitor-badge-id uint))
+    (let (
+            (visitor-badge-data (unwrap! (get-visitor-badge-info visitor-badge-id) ERR_NOT_FOUND))
+            (sponsor-limits-data (get-sponsor-limits (get sponsor visitor-badge-data)))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts!
+            (or
+                (is-contract-owner tx-sender)
+                (is-eq tx-sender (get sponsor visitor-badge-data))
+                (is-location-admin tx-sender (get location-id visitor-badge-data))
+            )
+            ERR_UNAUTHORIZED
+        )
+        (map-set visitor-badges visitor-badge-id
+            (merge visitor-badge-data { active: false })
+        )
+        (if (get active visitor-badge-data)
+            (map-set sponsor-limits (get sponsor visitor-badge-data)
+                (merge sponsor-limits-data { current-active-visitors: (- (get current-active-visitors sponsor-limits-data) u1) })
+            )
+            true
+        )
+        (ok true)
+    )
+)
+
+(define-public (cleanup-expired-visitor-badges (visitor-badge-ids (list 20 uint)))
+    (begin
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (ok (map cleanup-single-visitor-badge visitor-badge-ids))
+    )
+)
+
+(define-private (cleanup-single-visitor-badge (visitor-badge-id uint))
+    (match (get-visitor-badge-info visitor-badge-id)
+        visitor-badge-data (if (and
+                (get active visitor-badge-data)
+                (<= (get expires-at visitor-badge-data) stacks-block-height)
+            )
+            (let ((sponsor-limits-data (get-sponsor-limits (get sponsor visitor-badge-data))))
+                (map-set visitor-badges visitor-badge-id
+                    (merge visitor-badge-data { active: false })
+                )
+                (map-set sponsor-limits (get sponsor visitor-badge-data)
+                    (merge sponsor-limits-data { current-active-visitors: (- (get current-active-visitors sponsor-limits-data) u1) })
+                )
+                true
+            )
+            false
+        )
+        false
     )
 )
