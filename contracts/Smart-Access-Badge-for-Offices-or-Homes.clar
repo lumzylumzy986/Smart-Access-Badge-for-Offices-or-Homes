@@ -757,3 +757,200 @@
         false
     )
 )
+
+(define-map batch-operations
+    uint
+    {
+        operations: (list
+            50
+            {
+                operation-type: (string-ascii 10),
+                recipient: principal,
+                badge-id: (optional uint),
+                location-id: uint,
+                access-level: uint,
+                duration-blocks: uint,
+                metadata-uri: (string-ascii 256),
+            }
+        ),
+        executor: principal,
+        total-operations: uint,
+        completed-operations: uint,
+        created-at: uint,
+        status: (string-ascii 20),
+    }
+)
+
+(define-data-var next-batch-id uint u1)
+
+(define-read-only (get-batch-operation (batch-id uint))
+    (map-get? batch-operations batch-id)
+)
+
+(define-private (execute-single-operation
+        (operation {
+            operation-type: (string-ascii 10),
+            recipient: principal,
+            badge-id: (optional uint),
+            location-id: uint,
+            access-level: uint,
+            duration-blocks: uint,
+            metadata-uri: (string-ascii 256),
+        })
+        (result {
+            success-count: uint,
+            total-processed: uint,
+        })
+    )
+    (let (
+            (operation-type (get operation-type operation))
+            (is-success (if (is-eq operation-type "mint")
+                (is-ok (mint-badge (get recipient operation) (get location-id operation)
+                    (get access-level operation)
+                    (get duration-blocks operation)
+                    (get metadata-uri operation)
+                ))
+                (if (is-eq operation-type "revoke")
+                    (if (is-some (get badge-id operation))
+                        (is-ok (revoke-badge (unwrap-panic (get badge-id operation))))
+                        false
+                    )
+                    (if (is-eq operation-type "extend")
+                        (if (is-some (get badge-id operation))
+                            (is-ok (extend-badge-expiry
+                                (unwrap-panic (get badge-id operation))
+                                (get duration-blocks operation)
+                            ))
+                            false
+                        )
+                        false
+                    )
+                )
+            ))
+        )
+        {
+            success-count: (if is-success
+                (+ (get success-count result) u1)
+                (get success-count result)
+            ),
+            total-processed: (+ (get total-processed result) u1),
+        }
+    )
+)
+
+(define-public (execute-batch-operations (operations (list
+    50
+    {
+        operation-type: (string-ascii 10),
+        recipient: principal,
+        badge-id: (optional uint),
+        location-id: uint,
+        access-level: uint,
+        duration-blocks: uint,
+        metadata-uri: (string-ascii 256),
+    }
+)))
+    (let (
+            (batch-id (var-get next-batch-id))
+            (current-block stacks-block-height)
+            (operations-count (len operations))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (> operations-count u0) ERR_INVALID_INPUT)
+        (asserts! (<= operations-count u50) ERR_INVALID_INPUT)
+        (map-set batch-operations batch-id {
+            operations: operations,
+            executor: tx-sender,
+            total-operations: operations-count,
+            completed-operations: u0,
+            created-at: current-block,
+            status: "executing",
+        })
+        (let ((execution-result (fold execute-single-operation operations {
+                success-count: u0,
+                total-processed: u0,
+            })))
+            (map-set batch-operations batch-id {
+                operations: operations,
+                executor: tx-sender,
+                total-operations: operations-count,
+                completed-operations: (get success-count execution-result),
+                created-at: current-block,
+                status: (if (is-eq (get success-count execution-result) operations-count)
+                    "completed"
+                    "partial"
+                ),
+            })
+            (var-set next-batch-id (+ batch-id u1))
+            (ok {
+                batch-id: batch-id,
+                total-operations: operations-count,
+                successful-operations: (get success-count execution-result),
+                failed-operations: (- operations-count (get success-count execution-result)),
+            })
+        )
+    )
+)
+
+(define-public (batch-mint-badges
+        (recipients (list 20 principal))
+        (location-id uint)
+        (access-level uint)
+        (duration-blocks uint)
+        (metadata-uri (string-ascii 256))
+    )
+    (let ((operations (map create-mint-operation recipients)))
+        (execute-batch-operations operations)
+    )
+)
+
+(define-private (create-mint-operation (recipient principal))
+    {
+        operation-type: "mint",
+        recipient: recipient,
+        badge-id: none,
+        location-id: u1,
+        access-level: u1,
+        duration-blocks: u1440,
+        metadata-uri: "batch-mint",
+    }
+)
+
+(define-public (batch-revoke-badges (badge-ids (list 20 uint)))
+    (let ((operations (map create-revoke-operation badge-ids)))
+        (execute-batch-operations operations)
+    )
+)
+
+(define-private (create-revoke-operation (badge-id uint))
+    {
+        operation-type: "revoke",
+        recipient: CONTRACT_OWNER,
+        badge-id: (some badge-id),
+        location-id: u0,
+        access-level: u0,
+        duration-blocks: u0,
+        metadata-uri: "",
+    }
+)
+
+(define-public (batch-extend-badges
+        (badge-ids (list 20 uint))
+        (additional-blocks uint)
+    )
+    (let ((operations (map create-extend-operation badge-ids)))
+        (execute-batch-operations operations)
+    )
+)
+
+(define-private (create-extend-operation (badge-id uint))
+    {
+        operation-type: "extend",
+        recipient: CONTRACT_OWNER,
+        badge-id: (some badge-id),
+        location-id: u0,
+        access-level: u0,
+        duration-blocks: u1440,
+        metadata-uri: "",
+    }
+)
