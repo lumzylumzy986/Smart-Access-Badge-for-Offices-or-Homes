@@ -70,6 +70,22 @@
     bool
 )
 
+(define-map badge-transfers
+    {
+        badge-id: uint,
+        transfer-id: uint,
+    }
+    {
+        from-owner: principal,
+        to-owner: principal,
+        initiated-at: uint,
+        completed-at: uint,
+        transfer-reason: (string-ascii 128),
+    }
+)
+
+(define-data-var next-transfer-id uint u1)
+
 ;; NFT Definition
 (define-non-fungible-token access-badge uint)
 
@@ -154,6 +170,30 @@
     )
     (match (get-location-info location-id)
         location-data (is-eq user (get admin location-data))
+        false
+    )
+)
+
+(define-read-only (get-badge-transfer-history
+        (badge-id uint)
+        (transfer-id uint)
+    )
+    (map-get? badge-transfers {
+        badge-id: badge-id,
+        transfer-id: transfer-id,
+    })
+)
+
+(define-read-only (can-transfer-badge
+        (badge-id uint)
+        (from-user principal)
+    )
+    (match (get-badge-info badge-id)
+        badge-data (and
+            (is-eq (get owner badge-data) from-user)
+            (get active badge-data)
+            (> (get expires-at badge-data) stacks-block-height)
+        )
         false
     )
 )
@@ -394,6 +434,58 @@
         (asserts! (is-contract-owner tx-sender) ERR_UNAUTHORIZED)
         (var-set contract-paused paused)
         (ok paused)
+    )
+)
+
+(define-private (update-user-badge-ownership
+        (old-owner principal)
+        (new-owner principal)
+        (badge-id uint)
+    )
+    (let ((new-owner-badges (get-user-badges new-owner)))
+        (map-set user-badges new-owner
+            (unwrap! (as-max-len? (append new-owner-badges badge-id) u50)
+                ERR_INVALID_INPUT
+            ))
+        (ok true)
+    )
+)
+
+(define-public (transfer-badge
+        (badge-id uint)
+        (to-user principal)
+        (transfer-reason (string-ascii 128))
+    )
+    (let (
+            (badge-data (unwrap! (get-badge-info badge-id) ERR_NOT_FOUND))
+            (transfer-id (var-get next-transfer-id))
+            (current-block stacks-block-height)
+        )
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (can-transfer-badge badge-id tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (not (is-eq tx-sender to-user)) ERR_INVALID_INPUT)
+        (asserts! (> (len transfer-reason) u0) ERR_INVALID_INPUT)
+        (try! (nft-transfer? access-badge badge-id tx-sender to-user))
+        (map-set badges badge-id (merge badge-data { owner: to-user }))
+        (try! (update-user-badge-ownership tx-sender to-user badge-id))
+        (map-set badge-transfers {
+            badge-id: badge-id,
+            transfer-id: transfer-id,
+        } {
+            from-owner: tx-sender,
+            to-owner: to-user,
+            initiated-at: current-block,
+            completed-at: current-block,
+            transfer-reason: transfer-reason,
+        })
+        (var-set next-transfer-id (+ transfer-id u1))
+        (ok {
+            badge-id: badge-id,
+            transfer-id: transfer-id,
+            from-owner: tx-sender,
+            to-owner: to-user,
+            completed-at: current-block,
+        })
     )
 )
 (define-map multisig-configs
