@@ -11,6 +11,7 @@
 (define-constant ERR_BADGE_EXPIRED (err u105))
 (define-constant ERR_LOCATION_LOCKED (err u106))
 (define-constant ERR_TIME_RESTRICTED (err u107))
+(define-constant ERR_RATE_LIMITED (err u108))
 
 ;; Data Variables
 (define-data-var next-badge-id uint u1)
@@ -85,6 +86,40 @@
 )
 
 (define-data-var next-transfer-id uint u1)
+
+(define-map rate-limit-config
+    uint
+    {
+        enabled: bool,
+        max-requests: uint,
+        time-window-blocks: uint,
+        cooldown-blocks: uint,
+    }
+)
+
+(define-map badge-access-tracking
+    {
+        badge-id: uint,
+        location-id: uint,
+    }
+    {
+        last-access-block: uint,
+        request-count: uint,
+        window-start-block: uint,
+    }
+)
+
+(define-map rate-limit-violations
+    {
+        badge-id: uint,
+        location-id: uint,
+        timestamp: uint,
+    }
+    {
+        attempted-block: uint,
+        violation-type: (string-ascii 32),
+    }
+)
 
 ;; NFT Definition
 (define-non-fungible-token access-badge uint)
@@ -195,6 +230,64 @@
             (> (get expires-at badge-data) stacks-block-height)
         )
         false
+    )
+)
+
+(define-read-only (get-rate-limit-config (location-id uint))
+    (default-to {
+        enabled: false,
+        max-requests: u10,
+        time-window-blocks: u144,
+        cooldown-blocks: u6,
+    }
+        (map-get? rate-limit-config location-id)
+    )
+)
+
+(define-read-only (get-badge-access-tracking
+        (badge-id uint)
+        (location-id uint)
+    )
+    (map-get? badge-access-tracking {
+        badge-id: badge-id,
+        location-id: location-id,
+    })
+)
+
+(define-read-only (check-rate-limit
+        (badge-id uint)
+        (location-id uint)
+        (current-block uint)
+    )
+    (let (
+            (config (get-rate-limit-config location-id))
+            (tracking (get-badge-access-tracking badge-id location-id))
+        )
+        (if (not (get enabled config))
+            (ok true)
+            (match tracking
+                tracking-data (let (
+                        (blocks-since-last (- current-block (get last-access-block tracking-data)))
+                        (blocks-since-window (- current-block (get window-start-block tracking-data)))
+                        (cooldown-passed (>= blocks-since-last (get cooldown-blocks config)))
+                        (window-expired (>= blocks-since-window (get time-window-blocks config)))
+                    )
+                    (if (not cooldown-passed)
+                        (err "cooldown")
+                        (if window-expired
+                            (ok true)
+                            (if (< (get request-count tracking-data)
+                                    (get max-requests config)
+                                )
+                                (ok true)
+                                (err "max-requests")
+                            )
+                        )
+                    )
+                )
+                (ok true)
+            )
+        )
     )
 )
 
@@ -342,10 +435,58 @@
             (timestamp (unwrap-panic (get-stacks-block-info? time current-block)))
             (has-permission (unwrap-panic (check-access-permission badge-id location-id)))
             (is-emergency (default-to false (map-get? emergency-override tx-sender)))
+            (rate-limit-check (check-rate-limit badge-id location-id current-block))
+            (config (get-rate-limit-config location-id))
+            (tracking (get-badge-access-tracking badge-id location-id))
         )
         (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
         (asserts! (is-eq tx-sender (get owner badge-data)) ERR_UNAUTHORIZED)
         (asserts! (or has-permission is-emergency) ERR_ACCESS_DENIED)
+        (if (is-ok rate-limit-check)
+            true
+            (begin
+                (map-set rate-limit-violations {
+                    badge-id: badge-id,
+                    location-id: location-id,
+                    timestamp: timestamp,
+                } {
+                    attempted-block: current-block,
+                    violation-type: (unwrap-err! rate-limit-check ERR_RATE_LIMITED),
+                })
+                (asserts! false ERR_RATE_LIMITED)
+            )
+        )
+        (match tracking
+            tracking-data (let (
+                    (blocks-since-window (- current-block (get window-start-block tracking-data)))
+                    (window-expired (>= blocks-since-window (get time-window-blocks config)))
+                    (new-count (if window-expired
+                        u1
+                        (+ (get request-count tracking-data) u1)
+                    ))
+                    (new-window-start (if window-expired
+                        current-block
+                        (get window-start-block tracking-data)
+                    ))
+                )
+                (map-set badge-access-tracking {
+                    badge-id: badge-id,
+                    location-id: location-id,
+                } {
+                    last-access-block: current-block,
+                    request-count: new-count,
+                    window-start-block: new-window-start,
+                })
+            )
+            (map-set badge-access-tracking {
+                badge-id: badge-id,
+                location-id: location-id,
+            } {
+                last-access-block: current-block,
+                request-count: u1,
+                window-start-block: current-block,
+            })
+        )
         (map-set access-logs {
             badge-id: badge-id,
             timestamp: timestamp,
@@ -488,6 +629,34 @@
         })
     )
 )
+
+(define-public (configure-rate-limit
+        (location-id uint)
+        (enabled bool)
+        (max-requests uint)
+        (time-window-blocks uint)
+        (cooldown-blocks uint)
+    )
+    (begin
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts!
+            (or (is-contract-owner tx-sender) (is-location-admin tx-sender location-id))
+            ERR_UNAUTHORIZED
+        )
+        (asserts! (is-some (get-location-info location-id)) ERR_NOT_FOUND)
+        (asserts! (> max-requests u0) ERR_INVALID_INPUT)
+        (asserts! (> time-window-blocks u0) ERR_INVALID_INPUT)
+        (asserts! (> cooldown-blocks u0) ERR_INVALID_INPUT)
+        (map-set rate-limit-config location-id {
+            enabled: enabled,
+            max-requests: max-requests,
+            time-window-blocks: time-window-blocks,
+            cooldown-blocks: cooldown-blocks,
+        })
+        (ok true)
+    )
+)
+
 (define-map multisig-configs
     uint
     {
