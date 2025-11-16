@@ -342,6 +342,33 @@
     )
 )
 
+(define-private (build-badge-summary (badge-id uint))
+    (match (get-badge-info badge-id)
+        badge-data
+        {
+            badge-id: badge-id,
+            location-id: (get location-id badge-data),
+            access-level: (get access-level badge-data),
+            active: (get active badge-data),
+            expires-at: (get expires-at badge-data),
+        }
+        {
+            badge-id: badge-id,
+            location-id: u0,
+            access-level: u0,
+            active: false,
+            expires-at: u0,
+        }
+    )
+)
+
+(define-read-only (get-user-access-summary (user principal))
+    {
+        user: user,
+        badges: (map build-badge-summary (get-user-badges user)),
+    }
+)
+
 ;; Public functions
 (define-public (create-location
         (name (string-ascii 64))
